@@ -56,6 +56,7 @@ use migrate::{MigrationBanner, MigrationEvent, MigrationNotification, MigrationT
 use migrator::migrate_keymap;
 use onboarding::multibuffer_hint::MultibufferHint;
 pub use open_listener::*;
+use frappe_studio::FrappeStudioPanel;
 use github_issues_panel::GithubIssuesPanel;
 use outline_panel::OutlinePanel;
 use paths::{
@@ -778,6 +779,7 @@ fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<a
         let project_panel = ProjectPanel::load(workspace_handle.clone(), cx.clone());
         let outline_panel = OutlinePanel::load(workspace_handle.clone(), cx.clone());
         let github_issues_panel = GithubIssuesPanel::load(workspace_handle.clone(), cx.clone());
+        let frappe_studio_panel = FrappeStudioPanel::load(workspace_handle.clone(), cx.clone());
         let terminal_panel = TerminalPanel::load(workspace_handle.clone(), cx.clone());
         let git_panel = GitPanel::load(workspace_handle.clone(), cx.clone());
         let channels_panel =
@@ -803,6 +805,7 @@ fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<a
             add_panel_when_ready(project_panel, workspace_handle.clone(), cx.clone()),
             add_panel_when_ready(outline_panel, workspace_handle.clone(), cx.clone()),
             add_panel_when_ready(github_issues_panel, workspace_handle.clone(), cx.clone()),
+            add_panel_when_ready(frappe_studio_panel, workspace_handle.clone(), cx.clone()),
             add_panel_when_ready(terminal_panel, workspace_handle.clone(), cx.clone()),
             add_panel_when_ready(git_panel, workspace_handle.clone(), cx.clone()),
             add_panel_when_ready(channels_panel, workspace_handle.clone(), cx.clone()),
@@ -1545,7 +1548,7 @@ impl gpui::Global for PendingAboutWindow {}
 fn open_about_window(cx: &mut App) {
     fn about_window_icon(release_channel: ReleaseChannel) -> Arc<Image> {
         let bytes = match release_channel {
-            ReleaseChannel::Dev => include_bytes!("../resources/app-icon-dev.png").as_slice(),
+            ReleaseChannel::Dev => include_bytes!("../resources/app-icon-benchpress.png").as_slice(),
             ReleaseChannel::Nightly => {
                 include_bytes!("../resources/app-icon-nightly.png").as_slice()
             }
@@ -6505,6 +6508,7 @@ mod tests {
                 "encoding_selector",
                 "feedback",
                 "file_finder",
+                "frappe_studio",
                 "git",
                 "git_graph",
                 "git_panel",
@@ -6760,6 +6764,7 @@ mod tests {
             project_panel::init(cx);
             outline_panel::init(cx);
             github_issues_panel::init(cx);
+            frappe_studio::init(cx);
             terminal_view::init(cx);
             let credentials_provider = zed_credentials_provider::global(cx);
             copilot_chat::init(

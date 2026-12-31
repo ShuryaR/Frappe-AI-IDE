@@ -202,6 +202,7 @@ impl VsCodeSettings {
             extension: ExtensionSettingsContent::default(),
             call_hierarchy: None,
             file_finder: None,
+            frappe_studio: None,
             git: self.git_settings_content(),
             git_panel: self.git_panel_settings_content(),
             git_graph: None,

@@ -12,6 +12,7 @@ use std::{
     ffi::OsString,
     io::ErrorKind,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::Arc,
     time::Duration,
 };
@@ -28,13 +29,14 @@ use gpui::{
 };
 use markdown::Markdown;
 use project::Project;
-use settings::{DockSide, RegisterSetting, Settings};
+use settings::{DockSide, GithubIssuesPanelAgent, RegisterSetting, Settings};
 use task::{ShellKind, SpawnInTerminal, TaskId};
 use ui::{
     Checkbox, IconButton, IconName, Label, LabelSize, ListItem, ToggleButtonGroup,
     ToggleButtonGroupStyle, ToggleButtonSimple, Tooltip, prelude::*,
 };
 use ui_input::InputField;
+use util::ResultExt as _;
 use workspace::{
     Workspace, WorkspaceSettings,
     dock::{DockPosition, Panel, PanelEvent},
@@ -46,8 +48,8 @@ use issues::{
     parse_issue_detail, parse_issues, parse_repo_override, read_limited,
 };
 use runs::{
-    MAX_RECORD_BYTES, RUNNER_VARIABLE, RunRecord, RunStatus, parse_run_record, record_path,
-    runner_arguments, runner_path,
+    MAX_RECORD_BYTES, RUNNER_VARIABLE, RunRecord, RunStatus, RunnerLogAgentServer, log_path,
+    parse_run_record, record_path, runner_arguments, runner_path, tooling_path,
 };
 
 actions!(
@@ -72,6 +74,9 @@ const RUN_RECORDS_INTERVAL: Duration = Duration::from_secs(5);
 struct GithubIssuesPanelSettings {
     dock: DockSide,
     runner: Option<String>,
+    agent: GithubIssuesPanelAgent,
+    no_sandbox: bool,
+    tooling: Option<String>,
 }
 
 impl Settings for GithubIssuesPanelSettings {
@@ -85,6 +90,9 @@ impl Settings for GithubIssuesPanelSettings {
                 .and_then(|panel| panel.dock)
                 .unwrap_or(DockSide::Right),
             runner: panel.and_then(|panel| panel.runner.clone()),
+            agent: panel.and_then(|panel| panel.agent).unwrap_or_default(),
+            no_sandbox: panel.and_then(|panel| panel.no_sandbox).unwrap_or(false),
+            tooling: panel.and_then(|panel| panel.tooling.clone()),
         }
     }
 }
@@ -368,10 +376,18 @@ impl GithubIssuesPanel {
     ) {
         self.notice = None;
         cx.notify();
+        let settings = GithubIssuesPanelSettings::get_global(cx);
         let runner = runner_path(
-            GithubIssuesPanelSettings::get_global(cx).runner.as_deref(),
+            settings.runner.as_deref(),
             self.runner_from_environment.clone(),
         );
+        let agent = settings.agent;
+        let no_sandbox = settings.no_sandbox;
+        let tooling = if agent == GithubIssuesPanelAgent::Antigravity {
+            tooling_path(settings.tooling.as_deref())
+        } else {
+            Ok(None)
+        };
         let fs = self.fs.clone();
         let workspace = self.workspace.clone();
         // The same condition as in `ui_prompt`, whose own prompts render Markdown.
@@ -385,6 +401,14 @@ impl GithubIssuesPanel {
                     "The runner does not exist: {}",
                     runner.display()
                 );
+                let tooling = tooling?;
+                if let Some(tooling) = &tooling {
+                    ensure!(
+                        fs.is_file(tooling).await,
+                        "The tooling server does not exist: {}",
+                        tooling.display()
+                    );
+                }
                 let root = fs.canonicalize(&source.root).await?;
                 if let Some(record) = record_path(&root, source.number)
                     && fs.metadata(&record).await?.is_some()
@@ -397,11 +421,17 @@ impl GithubIssuesPanel {
                         record.display()
                     );
                 }
-                let task = runner_task(&runner, &source)?;
+                let task = runner_task(&runner, &source, agent, no_sandbox, tooling.as_deref())?;
                 let answer = cx.prompt(
                     PromptLevel::Warning,
                     &format!("Run issue #{} with an agent?", source.number),
-                    Some(&run_warning(&task, &source, &title, prompt_is_markdown)),
+                    Some(&run_warning(
+                        &task,
+                        &source,
+                        &title,
+                        no_sandbox,
+                        prompt_is_markdown,
+                    )),
                     &RUN_PROMPT_ANSWERS,
                 );
                 if answer.await != Ok(RUN_ANSWER) {
@@ -412,6 +442,36 @@ impl GithubIssuesPanel {
                 let exit = workspace.update_in(cx, |workspace, window, cx| {
                     workspace.spawn_in_terminal(task, window, cx)
                 })?;
+                if let (Some(log_path), Some(record_path)) = (
+                    log_path(&root, source.number),
+                    record_path(&root, source.number),
+                ) {
+                    let server = Rc::new(RunnerLogAgentServer::new(
+                        source.number,
+                        title.clone(),
+                        log_path,
+                        record_path,
+                        fs.clone(),
+                    ));
+                    let thread_title: SharedString =
+                        format!("#{} {}", source.number, title).into();
+                    workspace
+                        .update_in(cx, |workspace, window, cx| {
+                            if let Some(agent_panel) =
+                                workspace.focus_panel::<AgentPanel>(window, cx)
+                            {
+                                agent_panel.update(cx, |agent_panel, cx| {
+                                    agent_panel.open_readonly_thread_with_server(
+                                        server,
+                                        Some(thread_title),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }
+                        })
+                        .log_err();
+                }
                 match exit.await {
                     Some(Err(error)) => Err(error.context("The runner did not start")),
                     // The terminal and the run record show how the run itself ended.
@@ -419,6 +479,60 @@ impl GithubIssuesPanel {
                 }
             };
             if let Err(error) = run.await {
+                this.update(cx, |this, cx| {
+                    this.notice = Some(format!("{error:#}").into());
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    fn open_run_in_agent_panel(
+        &mut self,
+        source: IssueSource,
+        title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.notice = None;
+        cx.notify();
+        let fs = self.fs.clone();
+        let workspace = self.workspace.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let open = async {
+                let root = fs.canonicalize(&source.root).await?;
+                let log_path = log_path(&root, source.number)
+                    .context("Cannot determine runner log path for this folder.")?;
+                let record_path = record_path(&root, source.number)
+                    .context("Cannot determine runner record path for this folder.")?;
+                let server = Rc::new(RunnerLogAgentServer::new(
+                    source.number,
+                    title.clone(),
+                    log_path,
+                    record_path,
+                    fs,
+                ));
+                let thread_title: SharedString = format!("#{} {}", source.number, title).into();
+                let opened = workspace.update_in(cx, |workspace, window, cx| {
+                    let Some(agent_panel) = workspace.focus_panel::<AgentPanel>(window, cx) else {
+                        return false;
+                    };
+                    agent_panel.update(cx, |agent_panel, cx| {
+                        agent_panel.open_readonly_thread_with_server(
+                            server,
+                            Some(thread_title),
+                            window,
+                            cx,
+                        );
+                    });
+                    true
+                })?;
+                ensure!(opened, "The agent panel is not available.");
+                Ok(())
+            };
+            if let Err(error) = open.await {
                 this.update(cx, |this, cx| {
                     this.notice = Some(format!("{error:#}").into());
                     cx.notify();
@@ -484,7 +598,13 @@ impl GithubIssuesPanel {
         }
     }
 
-    fn render_run(&self, number: u64) -> Option<impl IntoElement + use<>> {
+    fn render_run(
+        &self,
+        source: IssueSource,
+        title: String,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let number = source.number;
         let run = self.runs.get(&number)?;
         let color = match run.status {
             RunStatus::Ready | RunStatus::PrOpened => Color::Success,
@@ -502,6 +622,7 @@ impl GithubIssuesPanel {
         };
         Some(
             h_flex()
+                .flex_wrap()
                 .gap_2()
                 .child(
                     div()
@@ -510,6 +631,23 @@ impl GithubIssuesPanel {
                             Label::new(run.status.title())
                                 .size(LabelSize::Small)
                                 .color(color),
+                        ),
+                )
+                .child(
+                    div()
+                        .debug_selector(move || format!("github-issue-view-run-{number}"))
+                        .child(
+                            Button::new(("github-issue-view-run", number), "View run")
+                                .label_size(LabelSize::Small)
+                                .tooltip(Tooltip::text("Open run log in Agent Panel"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_run_in_agent_panel(
+                                        source.clone(),
+                                        title.clone(),
+                                        window,
+                                        cx,
+                                    )
+                                })),
                         ),
                 )
                 .when_some(run.pull_request.clone(), |this, url| {
@@ -564,7 +702,9 @@ impl GithubIssuesPanel {
                                     IconName::PlayOutlined,
                                 )
                                 .tooltip(Tooltip::text("Run with agent"))
-                                .on_click(cx.listener(
+                                .on_click(cx.listener({
+                                    let source = source.clone();
+                                    let title = title.clone();
                                     move |this, _, window, cx| {
                                         this.run_with_agent(
                                             source.clone(),
@@ -572,8 +712,8 @@ impl GithubIssuesPanel {
                                             window,
                                             cx,
                                         )
-                                    },
-                                )),
+                                    }
+                                })),
                             ),
                     )
                     .child(
@@ -587,7 +727,7 @@ impl GithubIssuesPanel {
                                         .color(Color::Muted),
                                 )
                             })
-                            .children(self.render_run(number)),
+                            .children(self.render_run(source, title, cx)),
                     ),
             )
     }
@@ -653,7 +793,7 @@ impl GithubIssuesPanel {
                 let actions = actions
                     .child(
                         div().debug_selector(|| "github-issue-send".into()).child(
-                            Button::new("github-issue-send", "Send to Claude")
+                            Button::new("github-issue-send", "Send to Agent")
                                 .tooltip(Tooltip::text(
                                     "Opens a thread with the agent selected in the agent panel. \
                                      Nothing is sent until you send it.",
@@ -704,7 +844,7 @@ impl GithubIssuesPanel {
             .gap_2()
             .child(actions)
             .child(Label::new(format!("#{number} {title}")))
-            .children(self.render_run(number))
+            .children(self.render_run(open_issue.source.clone(), title.to_string(), cx))
             .child(content)
     }
 
@@ -765,7 +905,11 @@ impl GithubIssuesPanel {
 
 /// Reads a small file that others may control: it never follows a link, blocks on a pipe or reads
 /// more than `limit` bytes.
-async fn read_untrusted_file(fs: &dyn Fs, path: &Path, limit: u64) -> Result<Option<Vec<u8>>> {
+pub(crate) async fn read_untrusted_file(
+    fs: &dyn Fs,
+    path: &Path,
+    limit: u64,
+) -> Result<Option<Vec<u8>>> {
     #[cfg(unix)]
     if !fs.is_fake() {
         return match open_regular_file(path)? {
@@ -786,7 +930,7 @@ async fn read_untrusted_file(fs: &dyn Fs, path: &Path, limit: u64) -> Result<Opt
 /// Checks the open file, so swapping the path in between changes nothing. `Fs` has no way to do
 /// this.
 #[cfg(unix)]
-fn open_regular_file(path: &Path) -> Result<Option<std::fs::File>> {
+pub(crate) fn open_regular_file(path: &Path) -> Result<Option<std::fs::File>> {
     use std::os::unix::fs::OpenOptionsExt as _;
 
     let file = match std::fs::OpenOptions::new()
@@ -837,7 +981,13 @@ async fn load_runs(fs: &dyn Fs, root: &Path, numbers: Vec<u64>) -> HashMap<u64, 
     runs
 }
 
-fn runner_task(runner: &Path, source: &IssueSource) -> Result<SpawnInTerminal> {
+fn runner_task(
+    runner: &Path,
+    source: &IssueSource,
+    agent: GithubIssuesPanelAgent,
+    no_sandbox: bool,
+    tooling: Option<&Path>,
+) -> Result<SpawnInTerminal> {
     let label = format!("Run issue #{} with agent", source.number);
     Ok(SpawnInTerminal {
         id: TaskId(format!("github-issue-run-{}", source.number)),
@@ -848,7 +998,7 @@ fn runner_task(runner: &Path, source: &IssueSource) -> Result<SpawnInTerminal> {
         command: None,
         shell: task::Shell::WithArguments {
             program: "node".to_string(),
-            args: runner_arguments(runner, source)?,
+            args: runner_arguments(runner, source, agent, no_sandbox, tooling)?,
             title_override: None,
         },
         // Not the project folder: its settings can add environment variables to terminals there,
@@ -868,6 +1018,7 @@ fn run_warning(
     task: &SpawnInTerminal,
     source: &IssueSource,
     title: &str,
+    no_sandbox: bool,
     as_markdown: bool,
 ) -> String {
     // Hidden characters could reorder the text, and line breaks could fake lines of this prompt.
@@ -891,10 +1042,15 @@ fn run_warning(
             .join(" "),
         _ => String::new(),
     };
+    let sandbox_note = if no_sandbox {
+        "\nSandboxing is turned OFF (--no-sandbox): the agent runs with your full file access."
+    } else {
+        ""
+    };
     let warning = format!(
         "Issue: \u{201c}{}\u{201d}\nRepository: {}\nFolder: {}\n\nThe agent works on its own from \
          the text of the issue and its comments, which anyone may have written. It costs money \
-         and adds a branch to this repository.\n\n{command}",
+         and adds a branch to this repository.{sandbox_note}\n\n{command}",
         util::truncate_and_trailoff(&clean(title), 100),
         source
             .repo

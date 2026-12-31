@@ -6644,6 +6644,51 @@ dependencies = [
 ]
 
 [[package]]
+name = "frappe_studio"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "collections",
+ "credentials_provider",
+ "editor",
+ "frappe_studio_core",
+ "fs",
+ "futures 0.3.34",
+ "gpui",
+ "log",
+ "project",
+ "serde",
+ "serde_json",
+ "settings",
+ "task",
+ "tempfile",
+ "theme",
+ "theme_settings",
+ "ui",
+ "ui_input",
+ "util",
+ "uuid",
+ "workspace",
+ "zed_actions",
+ "zed_credentials_provider",
+]
+
+[[package]]
+name = "frappe_studio_core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml 0.9.8",
+ "uuid",
+]
+
+[[package]]
 name = "freetype-sys"
 version = "0.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7255,7 +7300,11 @@ dependencies = [
 name = "github_issues_panel"
 version = "0.1.0"
 dependencies = [
+ "acp_thread",
+ "action_log",
  "agent",
+ "agent-client-protocol",
+ "agent_servers",
  "agent_ui",
  "anyhow",
  "collections",
@@ -7265,6 +7314,7 @@ dependencies = [
  "gpui",
  "language_model",
  "libc",
+ "log",
  "markdown",
  "menu",
  "paths",
@@ -7281,6 +7331,7 @@ dependencies = [
  "ui_input",
  "util",
  "uuid",
+ "watch",
  "workspace",
 ]
 
@@ -12750,6 +12801,8 @@ dependencies = [
  "component",
  "db",
  "documented",
+ "frappe_studio",
+ "frappe_studio_core",
  "fs",
  "fuzzy",
  "gpui",
@@ -12760,6 +12813,7 @@ dependencies = [
  "schemars 1.0.4",
  "serde",
  "settings",
+ "task",
  "telemetry",
  "theme",
  "theme_settings",
@@ -23304,6 +23358,7 @@ dependencies = [
  "feature_flags",
  "feedback",
  "file_finder",
+ "frappe_studio",
  "fs",
  "futures 0.3.34",
  "git",

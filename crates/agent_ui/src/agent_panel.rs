@@ -1829,6 +1829,7 @@ impl AgentPanel {
             title,
             None,
             None,
+            true,
             AgentThreadSource::AgentPanel,
             window,
             cx,
@@ -4541,6 +4542,36 @@ impl AgentPanel {
         });
     }
 
+    pub fn open_readonly_thread_with_server(
+        &mut self,
+        server: Rc<dyn AgentServer>,
+        title: Option<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ext_agent = Agent::Custom {
+            id: server.agent_id(),
+        };
+        self.connection_store.update(cx, |store, _| {
+            store.remove_entry(&ext_agent);
+        });
+        let thread = self.create_agent_thread_inner(
+            ext_agent,
+            Some(server),
+            None,
+            None,
+            None,
+            title,
+            None,
+            None,
+            false,
+            AgentThreadSource::AgentPanel,
+            window,
+            cx,
+        );
+        self.set_base_view(thread.into(), true, window, cx);
+    }
+
     pub fn new_agent_thread_with_external_source_prompt(
         &mut self,
         external_source_prompt: Option<ExternalSourcePrompt>,
@@ -4675,6 +4706,7 @@ impl AgentPanel {
             title,
             initial_content,
             model_override,
+            true,
             source,
             window,
             cx,
@@ -4691,6 +4723,7 @@ impl AgentPanel {
         title: Option<SharedString>,
         initial_content: Option<AgentInitialContent>,
         model_override: Option<String>,
+        persist_selected_agent: bool,
         source: AgentThreadSource,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -4699,7 +4732,9 @@ impl AgentPanel {
         let workspace = self.workspace.clone();
         let project = self.project.clone();
 
-        self.set_selected_agent_and_persist(agent.clone(), cx);
+        if persist_selected_agent {
+            self.set_selected_agent_and_persist(agent.clone(), cx);
+        }
 
         let server = server_override
             .unwrap_or_else(|| agent.server(self.fs.clone(), self.thread_store.clone()));

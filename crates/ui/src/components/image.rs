@@ -14,6 +14,7 @@ use crate::traits::transformable::Transformable;
 )]
 #[strum(serialize_all = "snake_case")]
 pub enum VectorName {
+    BenchpressLogo,
     BusinessStamp,
     VipStamp,
     Grid,
@@ -189,5 +190,9 @@ mod tests {
     #[test]
     fn vector_path() {
         assert_eq!(VectorName::ZedLogo.path().as_ref(), "images/zed_logo.svg");
+        assert_eq!(
+            VectorName::BenchpressLogo.path().as_ref(),
+            "images/benchpress_logo.svg"
+        );
     }
 }

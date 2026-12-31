@@ -1,0 +1,153 @@
+name: Benchpress Build and Test
+
+on:
+  push:
+    branches:
+      - dev
+      - main
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Which job(s) to run"
+        required: false
+        default: "both"
+        type: choice
+        options:
+          - both
+          - test
+          - build
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event.inputs.mode || 'all' }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test (Linux)
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.mode == 'both' || inputs.mode == 'test' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 200
+
+      - name: Install Linux dependencies & restore mtimes
+        run: |
+          chmod +x ./script/ci-linux-deps.sh
+          ./script/ci-linux-deps.sh
+
+      - name: Ensure Rust toolchain
+        run: |
+          rustup show active-toolchain
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: benchpress-test-ws-v1
+          cache-all-crates: true
+          cache-workspace-crates: true
+          save-if: ${{ github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main' }}
+
+      - name: Run CI tests
+        env:
+          OUTPUT_DIR: outputs
+        run: |
+          chmod +x ./script/ci-test.sh
+          ./script/ci-test.sh
+
+      - name: Publish test summary
+        if: always()
+        run: |
+          {
+            echo "## Test Results"
+            echo '```text'
+            if [[ -f outputs/test.log ]]; then
+              tail -n 120 outputs/test.log
+            else
+              echo "outputs/test.log was not produced."
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload test outputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-outputs
+          path: outputs/
+          if-no-files-found: warn
+
+  build:
+    name: Build (Linux)
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.mode == 'both' || inputs.mode == 'build' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 200
+
+      - name: Install Linux dependencies & restore mtimes
+        run: |
+          chmod +x ./script/ci-linux-deps.sh
+          ./script/ci-linux-deps.sh
+
+      - name: Ensure Rust toolchain
+        run: |
+          rustup show active-toolchain
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: benchpress-build-ws-v1
+          cache-all-crates: true
+          cache-workspace-crates: true
+          save-if: ${{ github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main' }}
+
+      - name: Run CI build
+        env:
+          OUTPUT_DIR: outputs
+        run: |
+          chmod +x ./script/ci-build.sh
+          ./script/ci-build.sh
+
+      - name: Publish build summary
+        if: always()
+        run: |
+          {
+            echo "## Build Outputs"
+            if [[ -f outputs/checksums.txt ]]; then
+              echo '```text'
+              ls -lh outputs/bin/
+              echo ""
+              cat outputs/checksums.txt
+              echo '```'
+            fi
+            echo "### Build Log Tail"
+            echo '```text'
+            if [[ -f outputs/build.log ]]; then
+              tail -n 80 outputs/build.log
+            else
+              echo "outputs/build.log was not produced."
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload build outputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-outputs
+          path: outputs/
+          if-no-files-found: warn

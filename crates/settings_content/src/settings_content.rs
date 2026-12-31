@@ -443,6 +443,8 @@ pub struct SettingsContent {
 
     pub github_issues_panel: Option<GithubIssuesPanelSettingsContent>,
 
+    pub frappe_studio: Option<FrappeStudioSettingsContent>,
+
     pub project_panel: Option<ProjectPanelSettingsContent>,
 
     /// Configuration for Node-related features
@@ -576,7 +578,7 @@ impl SettingsContent {
 fallible_options::flattened_deserialize!(SettingsContent {
     sections: { project, theme, extension, workspace, editor, remote },
     options: {
-        call_hierarchy, command_palette, file_finder, git_panel, git_graph, github_issues_panel, tabs, tab_bar, tab_switcher, status_bar, preview_tabs, agent,
+        call_hierarchy, command_palette, file_finder, frappe_studio, git_panel, git_graph, github_issues_panel, tabs, tab_bar, tab_switcher, status_bar, preview_tabs, agent,
         agent_servers, audio, auto_update, base_keymap, collaboration_panel, debugger, diagnostics,
         git,
         global_lsp_settings, image_viewer, markdown_preview, repl, helix_mode, hide_mouse,
@@ -1460,6 +1462,16 @@ pub struct OutlinePanelSettingsContent {
     pub multi_buffer_hide_symbols: Option<bool>,
 }
 
+#[derive(
+    Clone, Copy, Default, Serialize, Deserialize, JsonSchema, MergeFrom, Debug, PartialEq, Eq,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum GithubIssuesPanelAgent {
+    #[default]
+    Claude,
+    Antigravity,
+}
+
 #[with_fallible_options]
 #[derive(Clone, Default, Serialize, Deserialize, JsonSchema, MergeFrom, Debug, PartialEq)]
 pub struct GithubIssuesPanelSettingsContent {
@@ -1473,6 +1485,60 @@ pub struct GithubIssuesPanelSettingsContent {
     ///
     /// Default: null
     pub runner: Option<String>,
+    /// Which agent `frappe-runner.js` should use for "Run with agent".
+    ///
+    /// Default: claude
+    pub agent: Option<GithubIssuesPanelAgent>,
+    /// Passes `--no-sandbox` to `frappe-runner.js` (needed on Linux where `sandbox-exec` is
+    /// unavailable). Only enable if you accept running the agent and `--verify` without isolation.
+    ///
+    /// Default: false
+    pub no_sandbox: Option<bool>,
+    /// Absolute path of an MCP tooling server script (for example, `frappe-ide/extension/server/index.js`)
+    /// passed via `--tooling` to `frappe-runner.js` when running an ACP/Antigravity agent. Read
+    /// from user settings only, never from a project.
+    ///
+    /// Default: null
+    pub tooling: Option<String>,
+}
+
+#[derive(
+    Clone, Copy, Default, Serialize, Deserialize, JsonSchema, MergeFrom, Debug, PartialEq, Eq,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum FrappeStudioMariadbAuthMode {
+    #[default]
+    Password,
+    Socket,
+}
+
+#[with_fallible_options]
+#[derive(Clone, Default, Serialize, Deserialize, JsonSchema, MergeFrom, Debug, PartialEq)]
+pub struct FrappeStudioSettingsContent {
+    /// The dock side for the Frappe Studio panel.
+    ///
+    /// Default: left
+    pub dock: Option<DockSide>,
+    /// Parent directories scanned for Frappe benches.
+    ///
+    /// Default: ["~/frappe-benches"]
+    pub scan_roots: Option<Vec<String>>,
+    /// Manually registered bench directories outside scan roots.
+    ///
+    /// Default: []
+    pub manual_benches: Option<Vec<String>>,
+    /// MariaDB authentication strategy for creating, restoring, or dropping sites.
+    ///
+    /// Default: password
+    pub mariadb_auth_mode: Option<FrappeStudioMariadbAuthMode>,
+    /// Optional MariaDB root username override (defaults to `root` when omitted).
+    ///
+    /// Default: null
+    pub mariadb_root_username: Option<String>,
+    /// Per-bench Node.js version overrides (bench realpath -> fnm version string, e.g. "20" or "24").
+    ///
+    /// Default: {}
+    pub node_overrides: Option<HashMap<String, String>>,
 }
 
 #[derive(

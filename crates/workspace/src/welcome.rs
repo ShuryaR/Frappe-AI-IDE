@@ -8,18 +8,20 @@ use agent_settings::AgentSettings;
 use git::Clone as GitClone;
 use gpui::{
     Action, App, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
-    ParentElement, Render, Styled, Task, TaskExt, Window, actions,
+    ParentElement, Render, Styled, Task, TaskExt, WeakEntity, Window, actions,
 };
-use gpui::{WeakEntity, linear_color_stop, linear_gradient};
 use menu::{SelectNext, SelectPrevious};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use settings::{DefaultOpenBehavior, Settings};
-use ui::{ButtonLike, Divider, DividerColor, KeyBinding, Vector, VectorName, prelude::*};
+use ui::{
+    ButtonLike, Divider, DividerColor, KeyBinding, TintColor, Vector, VectorName, prelude::*,
+};
 use util::ResultExt;
 use zed_actions::{
     Extensions, OpenKeymap, OpenOnboarding, OpenSettings, assistant::ToggleFocus, command_palette,
+    frappe_studio,
 };
 
 #[derive(PartialEq, Clone, Debug, Deserialize, Serialize, JsonSchema, Action)]
@@ -32,7 +34,7 @@ pub struct OpenRecentProject {
 actions!(
     zed,
     [
-        /// Show the Zed welcome screen
+        /// Show the Benchpress welcome screen
         ShowWelcome
     ]
 );
@@ -163,14 +165,14 @@ impl SectionEntry {
     }
 }
 
-const CONTENT: (Section<4>, Section<3>) = (
+const CONTENT: (Section<5>, Section<4>) = (
     Section {
         title: "Get Started",
         entries: [
             SectionEntry {
-                icon: IconName::Plus,
-                title: "New File",
-                action: &NewFile,
+                icon: IconName::Server,
+                title: "Open Frappe Studio",
+                action: &frappe_studio::OpenDashboard,
                 visibility_guard: SectionVisibility::Always,
             },
             SectionEntry {
@@ -186,6 +188,12 @@ const CONTENT: (Section<4>, Section<3>) = (
                 visibility_guard: SectionVisibility::Always,
             },
             SectionEntry {
+                icon: IconName::Plus,
+                title: "New File",
+                action: &NewFile,
+                visibility_guard: SectionVisibility::Always,
+            },
+            SectionEntry {
                 icon: IconName::ListCollapse,
                 title: "Open Command Palette",
                 action: &command_palette::Toggle,
@@ -196,6 +204,12 @@ const CONTENT: (Section<4>, Section<3>) = (
     Section {
         title: "Configure",
         entries: [
+            SectionEntry {
+                icon: IconName::Check,
+                title: "Benchpress Setup Guide",
+                action: &OpenOnboarding,
+                visibility_guard: SectionVisibility::Always,
+            },
             SectionEntry {
                 icon: IconName::Settings,
                 title: "Open Settings",
@@ -330,51 +344,70 @@ impl WelcomePage {
     }
 
     fn render_agent_card(&self, tab_index: usize, cx: &mut Context<Self>) -> impl IntoElement {
-        let focus = self.focus_handle.clone();
+        let studio_focus = self.focus_handle.clone();
+        let agent_focus = self.focus_handle.clone();
         let color = cx.theme().colors();
 
-        let description = "Run multiple threads at once, mix and match any ACP-compatible agent, and keep work conflict-free with worktrees.";
+        let description = "Manage Pilot & legacy benches, sites, and logs — or run Antigravity, Claude, and other ACP agents with the built-in 25-tool Frappe MCP server.";
 
         v_flex()
             .w_full()
-            .p_2()
+            .p_3()
+            .gap_2()
             .rounded_md()
             .border_1()
             .border_color(color.border_variant)
-            .bg(linear_gradient(
-                360.,
-                linear_color_stop(color.editor_background, 0.45),
-                linear_color_stop(color.panel_background, 1.0),
-            ))
+            .bg(color.surface_background)
             .child(
                 h_flex()
                     .gap_1p5()
                     .child(
-                        Icon::new(IconName::ZedAssistant)
-                            .color(Color::Muted)
+                        Icon::new(IconName::Server)
+                            .color(Color::Accent)
                             .size(IconSize::Small),
                     )
-                    .child(Label::new("Collaborate with Agents")),
+                    .child(
+                        Label::new("Frappe Studio & AI Agents")
+                            .weight(gpui::FontWeight::SEMIBOLD),
+                    ),
             )
             .child(
                 Label::new(description)
                     .size(LabelSize::Small)
-                    .color(Color::Muted)
-                    .mb_2(),
+                    .color(Color::Muted),
             )
             .child(
-                Button::new("open-agent", "Open Agent Panel")
-                    .full_width()
-                    .tab_index(tab_index as isize)
-                    .style(ButtonStyle::Outlined)
-                    .key_binding(
-                        KeyBinding::for_action_in(&ToggleFocus, &self.focus_handle, cx)
-                            .size(rems_from_px(12_f32)),
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(
+                        Button::new("welcome-open-studio", "Open Frappe Studio")
+                            .full_width()
+                            .tab_index(tab_index as isize)
+                            .style(ButtonStyle::Tinted(TintColor::Accent))
+                            .start_icon(Icon::new(IconName::Server).size(IconSize::Small))
+                            .on_click(move |_, window, cx| {
+                                studio_focus.dispatch_action(
+                                    &frappe_studio::OpenDashboard,
+                                    window,
+                                    cx,
+                                );
+                            }),
                     )
-                    .on_click(move |_, window, cx| {
-                        focus.dispatch_action(&ToggleWorkspaceSidebar, window, cx);
-                        focus.dispatch_action(&ToggleFocus, window, cx);
-                    }),
+                    .child(
+                        Button::new("open-agent", "Open Agent Panel")
+                            .full_width()
+                            .tab_index((tab_index + 1) as isize)
+                            .style(ButtonStyle::Outlined)
+                            .key_binding(
+                                KeyBinding::for_action_in(&ToggleFocus, &self.focus_handle, cx)
+                                    .size(rems_from_px(12_f32)),
+                            )
+                            .on_click(move |_, window, cx| {
+                                agent_focus.dispatch_action(&ToggleWorkspaceSidebar, window, cx);
+                                agent_focus.dispatch_action(&ToggleFocus, window, cx);
+                            }),
+                    ),
             )
     }
 
@@ -451,9 +484,9 @@ impl Render for WelcomePage {
         };
 
         let welcome_label = if self.fallback_to_recent_projects {
-            "Welcome back to Zed"
+            "Welcome back to Benchpress"
         } else {
-            "Welcome to Zed"
+            "Welcome to Benchpress"
         };
 
         h_flex()
@@ -480,13 +513,15 @@ impl Render for WelcomePage {
                             .justify_center()
                             .mb_4()
                             .gap_4()
-                            .child(Vector::square(VectorName::ZedLogo, rems_from_px(45_f32)))
+                            .child(Vector::square(
+                                VectorName::BenchpressLogo,
+                                rems_from_px(45_f32),
+                            ))
                             .child(
                                 v_flex().child(Headline::new(welcome_label)).child(
-                                    Label::new("The editor for what's next")
+                                    Label::new("AI-native IDE for Frappe & ERPNext")
                                         .size(LabelSize::Small)
-                                        .color(Color::Muted)
-                                        .italic(),
+                                        .color(Color::Muted),
                                 ),
                             ),
                     )
@@ -494,13 +529,13 @@ impl Render for WelcomePage {
                     .child(second_section)
                     .when(ai_enabled && !showing_recent_projects, |this| {
                         let agent_tab_index = next_tab_index;
-                        next_tab_index += 1;
+                        next_tab_index += 2;
                         this.child(self.render_agent_card(agent_tab_index, cx))
                     })
                     .when(!self.fallback_to_recent_projects, |this| {
                         this.child(
                             v_flex().gap_4().child(Divider::horizontal()).child(
-                                Button::new("welcome-exit", "Return to Onboarding")
+                                Button::new("welcome-exit", "Open Benchpress Setup Guide")
                                     .tab_index(next_tab_index as isize)
                                     .full_width()
                                     .label_size(LabelSize::XSmall)

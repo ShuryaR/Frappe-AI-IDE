@@ -167,6 +167,10 @@ impl AgentConnectionStore {
             .collect()
     }
 
+    pub fn remove_entry(&mut self, key: &Agent) {
+        self.entries.remove(key);
+    }
+
     pub fn restart_connection(
         &mut self,
         key: Agent,

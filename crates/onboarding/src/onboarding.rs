@@ -2,6 +2,8 @@ use crate::multibuffer_hint::MultibufferHint;
 use client::{Client, UserStore, zed_urls};
 use cloud_api_types::Plan;
 use db::kvp::KeyValueStore;
+use frappe_studio::{DashboardNavigation, StudioStore, open_dashboard_with, studio_store};
+use frappe_studio_core::health_checker::PackageManager;
 use fs::Fs;
 use gpui::{
     Action, AnyElement, App, AppContext, AsyncWindowContext, Context, Entity, EventEmitter,
@@ -15,9 +17,10 @@ use serde::Deserialize;
 use settings::{SettingsStore, VsCodeSettingsSource};
 use std::sync::Arc;
 use ui::{
-    Divider, KeyBinding, ParentElement as _, StatefulInteractiveElement, Vector, VectorName,
+    KeyBinding, ParentElement as _, StatefulInteractiveElement, TintColor, Vector, VectorName,
     WithScrollbar as _, prelude::*, rems_from_px,
 };
+use util::ResultExt as _;
 
 pub use workspace::welcome::ShowWelcome;
 use workspace::welcome::WelcomePage;
@@ -32,8 +35,14 @@ use zed_actions::OpenOnboarding;
 
 mod base_keymap_picker;
 mod basics_page;
+mod benchpress_onboarding;
 pub mod multibuffer_hint;
 mod theme_preview;
+
+use benchpress_onboarding::{
+    DetectedAgents, GhAuthCheck, OnboardingStep, detect_current_package_manager, is_step_ready,
+    probe_gh_auth, probe_local_agents, render_step_content,
+};
 
 /// Imports settings from Visual Studio Code.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Deserialize, JsonSchema, Action)]
@@ -207,15 +216,21 @@ pub fn show_onboarding_view(app_state: Arc<AppState>, cx: &mut App) -> Task<anyh
 
 struct Onboarding {
     workspace: WeakEntity<Workspace>,
+    studio_store: Entity<StudioStore>,
     focus_handle: FocusHandle,
     user_store: Entity<UserStore>,
     scroll_handle: ScrollHandle,
-    _settings_subscription: Subscription,
+    active_step: OnboardingStep,
+    package_manager: PackageManager,
+    gh_status: GhAuthCheck,
+    detected_agents: DetectedAgents,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl Onboarding {
     fn new(workspace: &Workspace, cx: &mut App) -> Entity<Self> {
         let font_family_cache = theme::FontFamilyCache::global(cx);
+        let store = studio_store(workspace, cx);
 
         let installed_agents = cx
             .global::<SettingsStore>()
@@ -262,15 +277,72 @@ impl Onboarding {
             })
             .detach();
 
-            Self {
+            store.update(cx, |store, cx| {
+                if store.benches.is_empty() || store.health.is_none() {
+                    store.refresh_all(cx);
+                }
+            });
+
+            let subscriptions = vec![
+                cx.observe_global::<SettingsStore>(move |_, cx| cx.notify()),
+                cx.observe(&store, |_, _, cx| cx.notify()),
+            ];
+
+            let mut view = Self {
                 workspace: workspace.weak_handle(),
+                studio_store: store,
                 focus_handle: cx.focus_handle(),
                 scroll_handle: ScrollHandle::new(),
                 user_store: workspace.user_store().clone(),
-                _settings_subscription: cx
-                    .observe_global::<SettingsStore>(move |_, cx| cx.notify()),
-            }
+                active_step: OnboardingStep::Environment,
+                package_manager: PackageManager::Unknown,
+                gh_status: GhAuthCheck::Checking,
+                detected_agents: DetectedAgents::default(),
+                _subscriptions: subscriptions,
+            };
+            view.refresh_environment_probes(cx);
+            view
         })
+    }
+
+    pub(crate) fn refresh_environment_probes(&mut self, cx: &mut Context<Self>) {
+        self.gh_status = GhAuthCheck::Checking;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let (package_manager, gh_status, detected_agents) = cx
+                .background_spawn(async move {
+                    (
+                        detect_current_package_manager(),
+                        probe_gh_auth(),
+                        probe_local_agents(),
+                    )
+                })
+                .await;
+
+            this.update(cx, |this, cx| {
+                this.package_manager = package_manager;
+                this.gh_status = gh_status;
+                this.detected_agents = detected_agents;
+                cx.notify();
+            })
+            .log_err();
+        })
+        .detach();
+    }
+
+    fn open_frappe_studio(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let store = self.studio_store.clone();
+        self.workspace
+            .update(cx, |workspace, cx| {
+                open_dashboard_with(
+                    workspace,
+                    store,
+                    DashboardNavigation::default(),
+                    window,
+                    cx,
+                );
+            })
+            .log_err();
     }
 
     fn on_finish(_: &Finish, _: &mut Window, cx: &mut App) {
@@ -297,7 +369,16 @@ impl Onboarding {
     }
 
     fn render_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        crate::basics_page::render_basics_page(&self.user_store, cx).into_any_element()
+        render_step_content(
+            self.active_step,
+            &self.workspace,
+            &self.studio_store,
+            &self.user_store,
+            self.package_manager,
+            &self.gh_status,
+            &self.detected_agents,
+            cx,
+        )
     }
 }
 
@@ -305,7 +386,7 @@ impl Onboarding {
 fn content_column() -> Div {
     v_flex()
         .min_w_0()
-        .max_w(rems_from_px(780_f32))
+        .max_w(rems_from_px(860_f32))
         .w_full()
         .mx_auto()
         .px_12()
@@ -313,6 +394,14 @@ fn content_column() -> Div {
 
 impl Render for Onboarding {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let ready_count = OnboardingStep::ALL
+            .iter()
+            .filter(|step| is_step_ready(**step, &self.studio_store, &self.gh_status, cx))
+            .count();
+        let active_step = self.active_step;
+        let prev_step = active_step.prev();
+        let next_step = active_step.next();
+
         v_flex()
             .image_cache(gpui::retain_all("onboarding-page"))
             .key_context({
@@ -338,47 +427,163 @@ impl Render for Onboarding {
             .child(
                 content_column()
                     .flex_none()
-                    .pt_12()
-                    .gap_6()
+                    .pt_8()
+                    .gap_4()
                     .child(
                         h_flex()
                             .w_full()
+                            .flex_wrap()
+                            .items_center()
                             .gap_4()
                             .justify_between()
                             .child(
                                 h_flex()
-                                    .gap_4()
-                                    .child(Vector::square(VectorName::ZedLogo, rems(2.5)))
+                                    .items_center()
+                                    .gap_3()
+                                    .child(Vector::square(
+                                        VectorName::BenchpressLogo,
+                                        rems_from_px(40_f32),
+                                    ))
                                     .child(
                                         v_flex()
                                             .child(
-                                                Headline::new("Welcome to Zed")
-                                                    .size(HeadlineSize::Small),
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        Headline::new("Welcome to Benchpress")
+                                                            .size(HeadlineSize::Small),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .px_2()
+                                                            .py_0p5()
+                                                            .rounded_sm()
+                                                            .border_1()
+                                                            .border_color(
+                                                                cx.theme().colors().border_variant,
+                                                            )
+                                                            .bg(cx
+                                                                .theme()
+                                                                .colors()
+                                                                .element_background)
+                                                            .child(
+                                                                Label::new(format!(
+                                                                    "{ready_count} / {} ready",
+                                                                    OnboardingStep::ALL.len()
+                                                                ))
+                                                                .size(LabelSize::XSmall)
+                                                                .color(
+                                                                    if ready_count
+                                                                        == OnboardingStep::ALL.len()
+                                                                    {
+                                                                        Color::Success
+                                                                    } else {
+                                                                        Color::Accent
+                                                                    },
+                                                                ),
+                                                            ),
+                                                    ),
                                             )
                                             .child(
-                                                Label::new("The editor for what's next")
+                                                Label::new("AI-native IDE for Frappe & ERPNext")
                                                     .color(Color::Muted)
-                                                    .size(LabelSize::Small)
-                                                    .italic(),
+                                                    .size(LabelSize::Small),
                                             ),
                                     ),
                             )
-                            .child({
-                                Button::new("finish_setup", "Finish Setup")
-                                    .style(ButtonStyle::Filled)
-                                    .size(ButtonSize::Medium)
-                                    .width(rems_from_px(200_f32))
-                                    .key_binding(KeyBinding::for_action_in(
-                                        &Finish,
-                                        &self.focus_handle,
-                                        cx,
-                                    ))
-                                    .on_click(|_, window, cx| {
-                                        window.dispatch_action(Finish.boxed_clone(), cx);
-                                    })
-                            }),
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("onboarding_open_studio", "Open Frappe Studio")
+                                            .style(ButtonStyle::Tinted(TintColor::Accent))
+                                            .size(ButtonSize::Medium)
+                                            .start_icon(
+                                                Icon::new(IconName::Server).size(IconSize::Small),
+                                            )
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_frappe_studio(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("finish_setup", "Finish")
+                                            .style(ButtonStyle::Outlined)
+                                            .size(ButtonSize::Medium)
+                                            .key_binding(KeyBinding::for_action_in(
+                                                &Finish,
+                                                &self.focus_handle,
+                                                cx,
+                                            ))
+                                            .on_click(|_, window, cx| {
+                                                window.dispatch_action(Finish.boxed_clone(), cx);
+                                            }),
+                                    ),
+                            ),
                     )
-                    .child(Divider::horizontal().color(ui::DividerColor::BorderVariant)),
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .flex_wrap()
+                            .gap_1()
+                            .border_b_1()
+                            .border_color(cx.theme().colors().border_variant)
+                            .children(OnboardingStep::ALL.into_iter().map(|step| {
+                                let active = step == active_step;
+                                let ready =
+                                    is_step_ready(step, &self.studio_store, &self.gh_status, cx);
+                                h_flex()
+                                    .id(SharedString::from(format!("onb-step-{step:?}")))
+                                    .items_center()
+                                    .gap_1p5()
+                                    .px_3()
+                                    .py_1p5()
+                                    .border_b_2()
+                                    .border_color(if active {
+                                        cx.theme().colors().border_focused
+                                    } else {
+                                        gpui::transparent_black()
+                                    })
+                                    .cursor_pointer()
+                                    .when(!active, |el| {
+                                        el.hover(|style| {
+                                            style.bg(cx.theme().colors().element_hover)
+                                        })
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.active_step = step;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        Icon::new(if ready {
+                                            IconName::Check
+                                        } else {
+                                            IconName::Circle
+                                        })
+                                        .size(IconSize::XSmall)
+                                        .color(if ready {
+                                            Color::Success
+                                        } else {
+                                            Color::Muted
+                                        }),
+                                    )
+                                    .child(
+                                        Label::new(step.label())
+                                            .size(LabelSize::Small)
+                                            .weight(if active {
+                                                gpui::FontWeight::SEMIBOLD
+                                            } else {
+                                                gpui::FontWeight::NORMAL
+                                            })
+                                            .color(if active {
+                                                Color::Default
+                                            } else {
+                                                Color::Muted
+                                            }),
+                                    )
+                            })),
+                    ),
             )
             .child(
                 div()
@@ -396,6 +601,63 @@ impl Render for Onboarding {
                             .child(content_column().pt_6().pb_12().child(self.render_page(cx))),
                     ),
             )
+            .child(
+                content_column()
+                    .flex_none()
+                    .py_3()
+                    .border_t_1()
+                    .border_color(cx.theme().colors().border_variant)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                Button::new("onb-step-back", "Back")
+                                    .style(ButtonStyle::Outlined)
+                                    .disabled(prev_step.is_none())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(prev) = prev_step {
+                                            this.active_step = prev;
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("onb-skip", "Skip for now")
+                                            .style(ButtonStyle::Subtle)
+                                            .on_click(|_, window, cx| {
+                                                window.dispatch_action(Finish.boxed_clone(), cx);
+                                            }),
+                                    )
+                                    .child(match next_step {
+                                        Some(next) => Button::new("onb-step-next", "Next Step")
+                                            .style(ButtonStyle::Tinted(TintColor::Accent))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.active_step = next;
+                                                cx.notify();
+                                            })),
+                                        None => Button::new(
+                                            "onb-launch-studio",
+                                            "Launch Frappe Studio",
+                                        )
+                                        .style(ButtonStyle::Tinted(TintColor::Accent))
+                                        .start_icon(
+                                            Icon::new(IconName::ArrowUpRight)
+                                                .size(IconSize::Small),
+                                        )
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_frappe_studio(window, cx);
+                                        })),
+                                    }),
+                            ),
+                    ),
+            )
     }
 }
 
@@ -411,7 +673,7 @@ impl Item for Onboarding {
     type Event = ItemEvent;
 
     fn tab_content_text(&self, _detail: usize, _cx: &App) -> SharedString {
-        "Onboarding".into()
+        "Benchpress Setup".into()
     }
 
     fn telemetry_event_text(&self) -> Option<&'static str> {
@@ -432,12 +694,21 @@ impl Item for Onboarding {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Option<Entity<Self>>> {
+        let store = self.studio_store.clone();
         Task::ready(Some(cx.new(|cx| Onboarding {
             workspace: self.workspace.clone(),
+            studio_store: store.clone(),
             user_store: self.user_store.clone(),
             scroll_handle: ScrollHandle::new(),
             focus_handle: cx.focus_handle(),
-            _settings_subscription: cx.observe_global::<SettingsStore>(move |_, cx| cx.notify()),
+            active_step: self.active_step,
+            package_manager: self.package_manager,
+            gh_status: self.gh_status.clone(),
+            detected_agents: self.detected_agents.clone(),
+            _subscriptions: vec![
+                cx.observe_global::<SettingsStore>(move |_, cx| cx.notify()),
+                cx.observe(&store, |_, _, cx| cx.notify()),
+            ],
         })))
     }
 

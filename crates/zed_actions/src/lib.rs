@@ -994,3 +994,19 @@ pub mod git_panel {
         ]
     );
 }
+
+pub mod frappe_studio {
+    use gpui::actions;
+
+    actions!(
+        frappe_studio,
+        [
+            /// Toggles focus on the Frappe Studio dock panel.
+            ToggleFocus,
+            /// Opens the full-width Frappe Studio dashboard tab in the active workspace pane.
+            OpenDashboard,
+            /// Refreshes local Frappe benches and environment health.
+            Refresh,
+        ]
+    );
+}

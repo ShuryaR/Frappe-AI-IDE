@@ -15,6 +15,7 @@ use std::{rc::Rc, sync::Arc};
 use ui::IconName;
 
 pub const GEMINI_ID: &str = "gemini";
+pub const ANTIGRAVITY_ID: &str = "antigravity";
 pub const CLAUDE_AGENT_ID: &str = "claude-acp";
 pub const CODEX_ID: &str = "codex-acp";
 pub const CURSOR_ID: &str = "cursor";
@@ -248,6 +249,13 @@ impl AgentServer for CustomAgentServer {
                     extra_env.insert("SURFACE".to_owned(), "zed".to_owned());
                 }
                 _ => {}
+            }
+        }
+        if agent_id.as_ref() == ANTIGRAVITY_ID {
+            for key in ["GEMINI_API_KEY", "GOOGLE_AI_API_KEY"] {
+                if let Ok(api_key) = std::env::var(key) {
+                    extra_env.insert(key.into(), api_key);
+                }
             }
         }
         let store = delegate.store.downgrade();

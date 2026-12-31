@@ -13,12 +13,17 @@ path = "src/github_issues_panel.rs"
 doctest = false
 
 [dependencies]
+acp_thread.workspace = true
+action_log.workspace = true
+agent-client-protocol.workspace = true
+agent_servers.workspace = true
 agent_ui.workspace = true
 anyhow.workspace = true
 collections.workspace = true
 fs.workspace = true
 futures.workspace = true
 gpui.workspace = true
+log.workspace = true
 markdown.workspace = true
 menu.workspace = true
 project.workspace = true
@@ -30,6 +35,7 @@ ui.workspace = true
 ui_input.workspace = true
 util.workspace = true
 uuid.workspace = true
+watch.workspace = true
 workspace.workspace = true
 
 [target.'cfg(unix)'.dependencies]

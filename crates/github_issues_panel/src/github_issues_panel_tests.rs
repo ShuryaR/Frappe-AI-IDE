@@ -585,8 +585,9 @@ async fn run_asks_first_and_then_starts_the_runner_without_a_shell(cx: &mut Test
     assert!(github.detail_queries().is_empty(), "only the button reacts");
     let (message, warning) = cx.pending_prompt().unwrap();
     assert!(message.contains("#1"), "{message}");
+    let plain_warning = warning.replace('\\', "");
     for text in ["Issue 1", "frappe/erpnext", "anyone", "/tools/runner.js"] {
-        assert!(warning.contains(text), "{warning}");
+        assert!(plain_warning.contains(text), "{warning}");
     }
     for (index, answer) in RUN_PROMPT_ANSWERS.into_iter().enumerate() {
         if index == RUN_ANSWER {
@@ -619,6 +620,71 @@ async fn run_asks_first_and_then_starts_the_runner_without_a_shell(cx: &mut Test
     assert!(
         notice(&panel, cx).contains("node was not found"),
         "a failed start is reported"
+    );
+}
+
+#[gpui::test]
+async fn run_passes_antigravity_and_no_sandbox_from_user_settings(cx: &mut TestAppContext) {
+    let (panel, workspace, github, fs, cx) = panel_in_workspace(
+        json!({".frappe-ide.json": r#"{"repo": "frappe/erpnext"}"#}),
+        Some(path!("/tools/runner.js")),
+        cx,
+    )
+    .await;
+    fs.insert_tree(path!("/tools"), json!({"runner.js": "", "server.js": ""}))
+        .await;
+    let terminal = FakeTerminal::default();
+    workspace.update(cx, |workspace, _| {
+        workspace.set_terminal_provider(terminal.clone())
+    });
+    cx.update(|_, cx| {
+        cx.update_global(|store: &mut SettingsStore, cx| {
+            store.update_user_settings(cx, |settings| {
+                let panel = settings.github_issues_panel.get_or_insert_default();
+                panel.agent = Some(settings::GithubIssuesPanelAgent::Antigravity);
+                panel.no_sandbox = Some(true);
+                panel.tooling = Some(path!("/tools/server.js").into());
+            });
+        });
+    });
+    activate(&panel, cx);
+    github.respond(0, Ok(vec![issue(1)]), cx);
+
+    click("github-issue-run-1", cx);
+    let (_, warning) = cx.pending_prompt().unwrap();
+    let plain_warning = warning.replace('\\', "");
+    assert!(plain_warning.contains("--no-sandbox"), "{warning}");
+    assert!(plain_warning.contains("--agent antigravity"), "{warning}");
+    assert!(
+        plain_warning.contains("--tooling /tools/server.js"),
+        "{warning}"
+    );
+    assert!(
+        plain_warning.contains("Sandboxing is turned OFF"),
+        "{warning}"
+    );
+    cx.simulate_prompt_answer("Run");
+    cx.run_until_parked();
+
+    let tasks = terminal.0.lock().unwrap().clone();
+    assert_eq!(tasks.len(), 1);
+    let executed = prepare_task_for_spawn(&tasks[0], &tasks[0].shell, false);
+    assert_eq!(
+        executed.args,
+        [
+            path!("/tools/runner.js"),
+            "run",
+            "1",
+            "--repo-dir",
+            path!("/work/project"),
+            "--repo",
+            "frappe/erpnext",
+            "--agent",
+            "antigravity",
+            "--tooling",
+            path!("/tools/server.js"),
+            "--no-sandbox",
+        ]
     );
 }
 
@@ -734,13 +800,20 @@ fn run_warning_shows_exact_paths_and_no_markup() {
         repo: None,
         number: 1,
     };
-    let task = crate::runner_task(Path::new("/tools/runner.js"), &source).unwrap();
+    let task = crate::runner_task(
+        Path::new("/tools/runner.js"),
+        &source,
+        settings::GithubIssuesPanelAgent::Claude,
+        false,
+        None,
+    )
+    .unwrap();
     let title = "[ok](https://evil.example) **bold**";
-    let plain = crate::run_warning(&task, &source, title, false);
+    let plain = crate::run_warning(&task, &source, title, false, false);
     assert!(plain.contains(title), "{plain}");
     assert!(plain.contains("--repo-dir '/work/my app *x*'"), "{plain}");
     assert!(plain.contains("Folder: '/work/my app *x*'"), "{plain}");
-    let markdown = crate::run_warning(&task, &source, title, true);
+    let markdown = crate::run_warning(&task, &source, title, false, true);
     assert!(!markdown.contains("[ok]("), "{markdown}");
     assert!(!markdown.contains("**bold**"), "{markdown}");
     assert!(!markdown.contains(" *x*"), "{markdown}");
@@ -919,6 +992,167 @@ async fn send_opens_an_unsent_agent_thread_marked_as_untrusted(cx: &mut TestAppC
         assert!(text.contains("Same here"), "{text}");
         assert!(thread.show_external_source_prompt_warning);
         assert!(thread.thread.read(cx).entries().is_empty(), "nothing sent");
+    });
+}
+
+#[gpui::test]
+async fn view_run_streams_acp_log_updates_into_agent_panel(cx: &mut TestAppContext) {
+    agent_ui::test_support::init_test(cx);
+    cx.update(|cx| {
+        agent::ThreadStore::init_global(cx);
+        agent_ui::thread_metadata_store::ThreadMetadataStore::init_global(cx);
+        language_model::LanguageModelRegistry::test(cx);
+        crate::init(cx);
+    });
+    let fs = FakeFs::new(cx.executor());
+    cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+    let first_line = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Inspecting repo..."}}}}"#;
+    fs.insert_tree(
+        path!("/work"),
+        json!({
+            "project": {},
+            ".frappe-runs": {
+                "project-issue-1.json": r#"{"issue": 1, "status": "started"}"#,
+                "project-issue-1.log": format!("{first_line}\n"),
+            }
+        }),
+    )
+    .await;
+    let project = Project::test(fs.clone(), [Path::new(path!("/work/project"))], cx).await;
+    let github = FakeGithub::default();
+    let client = github.client();
+    let (workspace, cx) =
+        cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+    let (_panel, agent_panel) = workspace.update_in(cx, |workspace, window, cx| {
+        let weak_workspace = cx.weak_entity();
+        let panel =
+            cx.new(|cx| GithubIssuesPanel::new(weak_workspace, project, client, None, window, cx));
+        workspace.add_panel(panel.clone(), window, cx);
+        let agent_panel = cx.new(|cx| AgentPanel::test_new(workspace, window, cx));
+        workspace.add_panel(agent_panel.clone(), window, cx);
+        (panel, agent_panel)
+    });
+    cx.run_until_parked();
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.focus_panel::<GithubIssuesPanel>(window, cx);
+    });
+    cx.run_until_parked();
+    github.respond(0, Ok(vec![issue(1)]), cx);
+    assert!(cx.debug_bounds("github-issue-view-run-1").is_some());
+
+    click("github-issue-view-run-1", cx);
+    let thread_view = agent_panel
+        .read_with(cx, |agent_panel, cx| agent_panel.active_thread_view(cx))
+        .expect("live runner thread is open in AgentPanel");
+    thread_view.read_with(cx, |view, cx| {
+        let thread = view.thread.read(cx);
+        assert_eq!(thread.entries().len(), 1);
+        assert!(
+            format!("{:?}", thread.entries()).contains("Inspecting repo..."),
+            "{:?}",
+            thread.entries()
+        );
+        assert!(
+            thread
+                .notices()
+                .iter()
+                .any(|(_, notice)| notice.title.contains("autonomous run")),
+            "{:?}",
+            thread.notices()
+        );
+    });
+
+    // Append another ACP chunk and mark the run finished; advancing the timer picks up both.
+    let second_line = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" Fixed!"}}}}"#;
+    fs.insert_file(
+        path!("/work/.frappe-runs/project-issue-1.log"),
+        format!("{first_line}\n{second_line}\n").into_bytes(),
+    )
+    .await;
+    fs.insert_file(
+        path!("/work/.frappe-runs/project-issue-1.json"),
+        br#"{"issue": 1, "status": "ready"}"#.to_vec(),
+    )
+    .await;
+    cx.executor().advance_clock(crate::runs::LOG_POLL_INTERVAL);
+    cx.run_until_parked();
+    cx.executor().advance_clock(crate::runs::LOG_POLL_INTERVAL);
+    cx.run_until_parked();
+
+    thread_view.read_with(cx, |view, cx| {
+        let thread = view.thread.read(cx);
+        let debug_entries = format!("{:?}", thread.entries());
+        assert!(debug_entries.contains("Inspecting repo..."), "{debug_entries}");
+        assert!(debug_entries.contains("Fixed!"), "{debug_entries}");
+        assert!(
+            thread
+                .notices()
+                .iter()
+                .any(|(_, notice)| notice.title == "Branch ready"),
+            "{:?}",
+            thread.notices()
+        );
+    });
+}
+
+#[gpui::test]
+async fn view_run_handles_multiple_new_entries_in_one_chunk(cx: &mut TestAppContext) {
+    agent_ui::test_support::init_test(cx);
+    cx.update(|cx| {
+        agent::ThreadStore::init_global(cx);
+        agent_ui::thread_metadata_store::ThreadMetadataStore::init_global(cx);
+        language_model::LanguageModelRegistry::test(cx);
+        crate::init(cx);
+    });
+    let fs = FakeFs::new(cx.executor());
+    cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+    let log = [
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Step 1"}}}}"#,
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"Read README","kind":"read","status":"in_progress"}}}"#,
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Step 2"}}}}"#,
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"call-2","title":"Edit file","kind":"edit","status":"completed"}}}"#,
+    ]
+    .join("\n")
+        + "\n";
+    fs.insert_tree(
+        path!("/work"),
+        json!({
+            "project": {},
+            ".frappe-runs": {
+                "project-issue-1.json": r#"{"issue": 1, "status": "ready"}"#,
+                "project-issue-1.log": log,
+            }
+        }),
+    )
+    .await;
+    let project = Project::test(fs.clone(), [Path::new(path!("/work/project"))], cx).await;
+    let github = FakeGithub::default();
+    let client = github.client();
+    let (workspace, cx) =
+        cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+    let (_panel, agent_panel) = workspace.update_in(cx, |workspace, window, cx| {
+        let weak_workspace = cx.weak_entity();
+        let panel =
+            cx.new(|cx| GithubIssuesPanel::new(weak_workspace, project, client, None, window, cx));
+        workspace.add_panel(panel.clone(), window, cx);
+        let agent_panel = cx.new(|cx| AgentPanel::test_new(workspace, window, cx));
+        workspace.add_panel(agent_panel.clone(), window, cx);
+        (panel, agent_panel)
+    });
+    cx.run_until_parked();
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.focus_panel::<GithubIssuesPanel>(window, cx);
+    });
+    cx.run_until_parked();
+    github.respond(0, Ok(vec![issue(1)]), cx);
+
+    click("github-issue-view-run-1", cx);
+    let thread_view = agent_panel
+        .read_with(cx, |agent_panel, cx| agent_panel.active_thread_view(cx))
+        .expect("live runner thread is open in AgentPanel");
+    thread_view.read_with(cx, |view, cx| {
+        let thread = view.thread.read(cx);
+        assert_eq!(thread.entries().len(), 4);
     });
 }
 

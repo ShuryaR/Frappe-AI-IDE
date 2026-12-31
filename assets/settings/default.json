@@ -1098,12 +1098,33 @@
     // Show "absolute" or "relative" dates in graph rows.
     "date_style": "absolute",
   },
+  "frappe_studio": {
+    // Where to dock the Frappe Studio panel. Can be 'left' or 'right'.
+    "dock": "left",
+    // Parent directories scanned for local Frappe benches.
+    "scan_roots": ["~/frappe-benches"],
+    // Manually registered Frappe bench paths outside scan_roots.
+    "manual_benches": [],
+    // MariaDB authentication mode for site operations. Can be 'password' or 'socket'.
+    "mariadb_auth_mode": "password",
+    // Optional MariaDB root username override (null defaults to root).
+    "mariadb_root_username": null,
+    // Per-bench Node.js version overrides (bench path -> fnm version, e.g. "20" or "24").
+    "node_overrides": {},
+  },
   "github_issues_panel": {
     // Where to dock the GitHub issues panel. Can be 'left' or 'right'.
     "dock": "right",
     // Absolute path of `frappe-runner.js` for "Run with agent". Project settings cannot change it.
     // When null, the FRAPPE_RUNNER environment variable is used.
     "runner": null,
+    // Which agent `frappe-runner.js` uses for "Run with agent". Can be 'claude' or 'antigravity'.
+    "agent": "claude",
+    // Passes `--no-sandbox` to `frappe-runner.js` (required on Linux). Project settings cannot change it.
+    "no_sandbox": false,
+    // Absolute path of an MCP tooling server script (e.g. `frappe-ide/extension/server/index.js`)
+    // passed via `--tooling` to `frappe-runner.js` for ACP/Antigravity runs. Project settings cannot change it.
+    "tooling": null,
   },
   "git_panel": {
     // Show "relative" or "absolute" dates in commit history.
@@ -3050,7 +3071,13 @@
   // Configures context servers for use by the agent.
   "context_servers": {},
   // Configures agent servers available in the agent panel.
-  "agent_servers": {},
+  "agent_servers": {
+    "antigravity": {
+      "type": "custom",
+      "command": "agy",
+      "args": ["acp"],
+    },
+  },
   "debugger": {
     "stepping_granularity": "line",
     "save_breakpoints": true,
